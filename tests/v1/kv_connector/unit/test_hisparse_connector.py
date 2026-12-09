@@ -25,6 +25,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.worker import (
     HiSparseConnectorWorker,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
+    OffloadingConnector,
+)
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.hisparse import runtime as runtime_module
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
@@ -75,6 +78,22 @@ def test_hisparse_requires_block_outermost_device_layout(use_mla, layout):
     config = MagicMock()
     config.model_config.use_mla = use_mla
     assert HiSparseConnector.get_required_kvcache_layout(config) == layout
+
+
+@pytest.mark.parametrize(("use_mla", "layout"), [(True, "BLHNC"), (False, "BLNHC")])
+def test_offloading_layout_follows_hisparse(use_mla, layout):
+    """Both connectors must agree on one device layout under HiSparse."""
+    config = MagicMock()
+    config.model_config.use_mla = use_mla
+    config.attention_config.hisparse_config = MagicMock()
+    assert HiSparseConnector.get_required_kvcache_layout(config) == layout
+    assert OffloadingConnector.get_required_kvcache_layout(config) == layout
+
+
+def test_offloading_layout_without_hisparse_stays_lbhnc():
+    config = MagicMock()
+    config.attention_config.hisparse_config = None
+    assert OffloadingConnector.get_required_kvcache_layout(config) == "LBHNC"
 
 
 def test_scheduler_stats_report_host_pool_usage():
