@@ -11,7 +11,12 @@ import torch
 from tests.models.utils import check_logprobs_close
 from vllm import SamplingParams
 from vllm.compilation.decorators import support_torch_compile
-from vllm.config import CompilationConfig, VllmConfig, set_current_vllm_config
+from vllm.config import (
+    CompilationConfig,
+    ParallelConfig,
+    VllmConfig,
+    set_current_vllm_config,
+)
 from vllm.config.compilation import (
     CompilationMode,
     CUDAGraphMode,
@@ -299,8 +304,11 @@ def test_piecewise_backend_empty_sym_shape_indices(vllm_runner):
         assert len(result) > 0, "Should generate non-empty output on second run"
 
 
-def _unbacked_compile_config() -> VllmConfig:
+def _unbacked_compile_config(
+    parallel_config: ParallelConfig | None = None,
+) -> VllmConfig:
     return VllmConfig(
+        parallel_config=parallel_config or ParallelConfig(),
         scheduler_config=SchedulerConfig(
             max_num_batched_tokens=128,
             max_model_len=512,
@@ -380,7 +388,7 @@ def test_unbacked_inferred_token_shape_keeps_sharded_intermediates_independent(
     monkeypatch: pytest.MonkeyPatch,
     disable_vllm_compile_cache,
 ):
-    """A sharded intermediate tensor must not inherit the token shape ID."""
+    """A sequence-parallel MoE sharded intermediate must keep its own shape."""
     monkeypatch.setenv("VLLM_USE_AOT_COMPILE", "1")
     monkeypatch.setenv("VLLM_USE_BYTECODE_HOOK", "0")
     disable_envs_cache()
@@ -406,7 +414,14 @@ def test_unbacked_inferred_token_shape_keeps_sharded_intermediates_independent(
                 )
             )
 
-    vllm_config = _unbacked_compile_config()
+    parallel_config = ParallelConfig(
+        tensor_parallel_size=2,
+        data_parallel_size=2,
+        enable_expert_parallel=True,
+        all2all_backend="allgather_reducescatter",
+        is_moe_model=False,
+    )
+    vllm_config = _unbacked_compile_config(parallel_config=parallel_config)
     with set_current_vllm_config(vllm_config), set_forward_context({}, vllm_config):
         model = Model(vllm_config=vllm_config).to(device)
         for num_tokens, num_intermediate in ((1, 1), (4, 2), (8, 4)):
@@ -427,3 +442,57 @@ def test_unbacked_inferred_token_shape_keeps_sharded_intermediates_independent(
                 )
             )
             torch.testing.assert_close(actual, expected)
+
+
+def test_unbacked_pipeline_stage_shares_token_shape_with_intermediates(
+    monkeypatch: pytest.MonkeyPatch,
+    disable_vllm_compile_cache,
+):
+    """Token-sized PP intermediates share the inferred token shape ID."""
+    monkeypatch.setenv("VLLM_USE_AOT_COMPILE", "1")
+    monkeypatch.setenv("VLLM_USE_BYTECODE_HOOK", "0")
+    disable_envs_cache()
+    device = current_platform.device_type
+
+    @support_torch_compile
+    class Model(torch.nn.Module):
+        def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+            super().__init__()
+            self.rotary_emb = get_rope(
+                head_size=32,
+                max_position=128,
+                dtype=torch.float32,
+                rope_parameters={
+                    "rope_type": "default",
+                    "mrope_section": [6, 5, 5],
+                    "mrope_interleaved": True,
+                    "rope_theta": 10000,
+                },
+                is_neox_style=True,
+            )
+
+        def forward(
+            self,
+            positions: torch.Tensor,
+            intermediate_tensors: IntermediateTensors,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            hidden_states = intermediate_tensors["hidden_states"]
+            query = hidden_states
+            key = hidden_states[..., :64]
+            return self.rotary_emb(positions, query, key)
+
+    vllm_config = _unbacked_compile_config()
+    with set_current_vllm_config(vllm_config), set_forward_context({}, vllm_config):
+        model = Model(vllm_config=vllm_config).to(device)
+        for num_tokens in (4, 8):
+            positions = torch.zeros((3, num_tokens), dtype=torch.long, device=device)
+            hidden_states = torch.arange(
+                num_tokens * 128, device=device, dtype=torch.float32
+            ).view(num_tokens, 128)
+            intermediate_tensors = IntermediateTensors({"hidden_states": hidden_states})
+            actual_query, actual_key = model(positions, intermediate_tensors)
+            query = hidden_states
+            key = hidden_states[..., :64]
+            expected_query, expected_key = model.rotary_emb(positions, query, key)
+            torch.testing.assert_close(actual_query, expected_query)
+            torch.testing.assert_close(actual_key, expected_key)

@@ -56,6 +56,7 @@ _TOKEN_ARG_DIMS = {
     "inputs_embeds": 0,
     "input_embeds": 0,
     "hidden_states": 0,
+    "intermediate_tensors": 0,
     "token_type_ids": 0,
     "positions": -1,
     "position_ids": -1,
@@ -166,8 +167,8 @@ def support_torch_compile(
         dynamic and share the shape_id `"b"` for decoder arguments such as
         `input_ids`, `inputs_embeds`, `positions`, and `hidden_states`.
         Other tensor arguments mark their first dimension as dynamic.
-        `intermediate_tensors` stays independent because sequence-parallel
-        pipeline stages can shard it below the token count.
+        `intermediate_tensors` shares the token shape when pipeline stages keep
+        token rows, and stays independent when sequence-parallel MoE shards it.
     - if the argument is annotated as `IntermediateTensors`, the first
         dimension of all the tensors in the intermediate tensors
         will be marked as dynamic.
@@ -500,9 +501,15 @@ def _support_torch_compile(
                     ]
                     mark_dynamic(arg, dim_shape_pairs)
                 elif isinstance(arg, IntermediateTensors):
+                    # Sequence-parallel MoE shards intermediate rows to this
+                    # TP rank, so they are not co-sized with the token args.
+                    shape_ids = dim_to_shape_id
+                    parallel_config = mod.vllm_config.parallel_config
+                    if parallel_config.use_sequence_parallel_moe:
+                        shape_ids = {}
                     for tensor in arg.tensors.values():
                         dim_shape_pairs = [
-                            (tensor.ndim + d if d < 0 else d, dim_to_shape_id.get(d))
+                            (tensor.ndim + d if d < 0 else d, shape_ids.get(d))
                             for d in dims
                         ]
                         mark_dynamic(tensor, dim_shape_pairs)
